@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { readFileSync } from 'fs';
 import { execFile } from 'child_process';
-const API_URL = 'https://gui.now/api/canvas';
+// GUI_NOW_BASE_URL points the CLI at another GUI host (a preview, or a local
+// fake API in the tests).
+const BASE_URL = (process.env.GUI_NOW_BASE_URL || 'https://gui.now').replace(/\/+$/, '');
+const API_URL = `${BASE_URL}/api/canvas`;
 const isTTY = process.stdout.isTTY ?? false;
 // Simple ANSI colors (only when TTY)
 const green = (s) => (isTTY ? `\x1b[32m${s}\x1b[0m` : s);
@@ -14,6 +17,7 @@ ${bold('gui')} — pipe HTML to gui.now, get a shareable URL
 
 ${bold('USAGE')}
   gui push [file] [options]    Create a canvas
+  gui spaces                   List the spaces and folders your key can publish to
   gui open <id>                Open a canvas in the browser
   gui help                     Show this help
 
@@ -22,17 +26,23 @@ ${bold('EXAMPLES')}
   gui push index.html --title "My Dashboard"
   gui push --markdown README.md
   echo "<h1>Hello</h1>" | gui push --open
+  gui push plan.html --space Stellar --folder Plans
 
 ${bold('OPTIONS')}
   -t, --title <title>     Canvas title
   -e, --expires <dur>     Expiry: 1h, 24h, 7d, 14d, 30d
   -m, --markdown          Treat input as markdown
   -o, --open              Open URL in browser after creation
+      --space <name|id>   Space to publish into (connect-link or team key)
+      --folder <name|id>  Folder in that space, or in your default space
   -j, --json              Output full JSON response
   -h, --help              Show help
 
 ${bold('ENVIRONMENT')}
-  GUI_NOW_API_KEY          Pro API key for higher limits
+  GUI_NOW_API_KEY          Your GUI key. A connect-link key (gui_agent_) can
+                           pick a space and folder by name; a team key
+                           (gui_team_) takes their ids. An account key
+                           (gui_live_) always publishes to your default space.
 `);
 }
 function parseArgs(argv) {
@@ -41,6 +51,8 @@ function parseArgs(argv) {
         file: undefined,
         title: undefined,
         expires: undefined,
+        space: undefined,
+        folder: undefined,
         markdown: false,
         json: false,
         open: false,
@@ -64,6 +76,12 @@ function parseArgs(argv) {
             case '-e':
             case '--expires':
                 result.expires = args[++i];
+                break;
+            case '--space':
+                result.space = args[++i];
+                break;
+            case '--folder':
+                result.folder = args[++i];
                 break;
             case '-m':
             case '--markdown':
@@ -148,6 +166,63 @@ function openUrl(url) {
         execFile('xdg-open', [url]);
     }
 }
+function apiKey() {
+    // GUI_NEW_API_KEY is the pre-rename name; still honoured so existing Pro
+    // keys keep working without the user having to re-export anything.
+    return process.env.GUI_NOW_API_KEY || process.env.GUI_NEW_API_KEY || undefined;
+}
+const NEEDS_KEY = 'Set GUI_NOW_API_KEY to a connect-link key (gui_agent_) or a team key (gui_team_) to choose a space or folder.';
+async function listSpaces(key) {
+    const res = await fetch(`${BASE_URL}/api/spaces`, { headers: { 'x-api-key': key } });
+    let data = {};
+    try {
+        data = (await res.json());
+    }
+    catch {
+        // Not JSON: fall through to the status line.
+    }
+    if (!res.ok)
+        throw new Error(data.error || `API error (${res.status})`);
+    return { spaces: Array.isArray(data.spaces) ? data.spaces : [] };
+}
+// An id wins over a name; names match in any case. Two names that only differ
+// in case are ambiguous, so the caller has to send the id.
+function pick(items, value, what, where) {
+    const byId = items.find((x) => x.id === value);
+    if (byId)
+        return byId;
+    const named = items.filter((x) => x.name.toLowerCase() === value.toLowerCase());
+    if (named.length === 1)
+        return named[0];
+    if (named.length > 1) {
+        throw new Error(`More than one ${what} is named "${value}"${where}: ${named.map((x) => x.id).join(', ')}. Pass the id instead.`);
+    }
+    throw new Error(`No ${what} named "${value}"${where}. Run gui spaces to see what this key can use.`);
+}
+// Turns --space/--folder into the ids POST /api/canvas takes. Connect-link keys
+// can list their spaces, so names work. Team keys can't list (GET /api/spaces
+// is for connect-link keys), so their values go through as ids. Account keys
+// always publish to the default space and the API ignores both fields, so say
+// that instead of publishing somewhere the caller didn't ask for.
+async function resolveTarget(space, folder) {
+    if (!space && !folder)
+        return {};
+    const key = apiKey();
+    if (!key)
+        throw new Error(NEEDS_KEY);
+    if (key.startsWith('gui_live_')) {
+        throw new Error('Account keys (gui_live_) always publish to your default space, so --space and --folder would be ignored. Drop them, or use a connect-link key.');
+    }
+    if (key.startsWith('gui_team_')) {
+        return { ...(space ? { space_id: space } : {}), ...(folder ? { group_id: folder } : {}) };
+    }
+    const { spaces } = await listSpaces(key);
+    const target = space ? pick(spaces, space, 'space', '') : spaces.find((s) => s.default) || spaces[0];
+    if (!target)
+        throw new Error('This key has no space to publish to. Run gui spaces to check.');
+    const group = folder ? pick(target.groups || [], folder, 'folder', ` in ${target.name}`) : undefined;
+    return { ...(space ? { space_id: target.id } : {}), ...(group ? { group_id: group.id } : {}) };
+}
 async function createCanvas(content, opts) {
     const body = {};
     if (opts.markdown) {
@@ -160,12 +235,14 @@ async function createCanvas(content, opts) {
         body.title = opts.title;
     if (opts.expires)
         body.expires = opts.expires;
+    if (opts.space_id)
+        body.space_id = opts.space_id;
+    if (opts.group_id)
+        body.group_id = opts.group_id;
     const headers = { 'Content-Type': 'application/json' };
-    // GUI_NEW_API_KEY is the pre-rename name; still honoured so existing Pro
-    // keys keep working without the user having to re-export anything.
-    const apiKey = process.env.GUI_NOW_API_KEY || process.env.GUI_NEW_API_KEY;
-    if (apiKey)
-        headers['x-api-key'] = apiKey;
+    const key = apiKey();
+    if (key)
+        headers['x-api-key'] = key;
     const res = await fetch(API_URL, {
         method: 'POST',
         headers,
@@ -200,7 +277,42 @@ async function main() {
         console.log(dim(`Opening https://gui.now/${opts.id}`));
         process.exit(0);
     }
+    if (opts.command === 'spaces') {
+        const key = apiKey();
+        if (!key) {
+            console.error(red(`Error: ${NEEDS_KEY}`));
+            process.exit(1);
+        }
+        try {
+            const data = await listSpaces(key);
+            if (opts.json) {
+                console.log(JSON.stringify(data, null, 2));
+            }
+            else {
+                for (const s of data.spaces) {
+                    const tags = [s.default ? 'default' : '', s.kind === 'team' ? 'team' : ''].filter(Boolean);
+                    console.log(`${bold(s.name)}  ${dim(s.id)}${tags.length ? `  (${tags.join(', ')})` : ''}`);
+                    for (const g of s.groups || [])
+                        console.log(`  ${g.name}  ${dim(g.id)}`);
+                }
+            }
+        }
+        catch (err) {
+            console.error(red(`Error: ${err.message}`));
+            process.exit(1);
+        }
+        process.exit(0);
+    }
     if (opts.command === 'push') {
+        // Check --space/--folder before reading input, so a wrong name costs nothing.
+        let target = {};
+        try {
+            target = await resolveTarget(opts.space, opts.folder);
+        }
+        catch (err) {
+            console.error(red(`Error: ${err.message}`));
+            process.exit(1);
+        }
         let content = '';
         if (opts.file) {
             try {
@@ -231,6 +343,7 @@ async function main() {
                 title: opts.title,
                 expires: opts.expires,
                 markdown: opts.markdown,
+                ...target,
             });
             if (opts.json) {
                 console.log(JSON.stringify(data, null, 2));
